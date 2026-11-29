@@ -88,12 +88,16 @@ export async function startMcpEndpoint(opts: { ha: HassClient | null; gate: Tool
         async (args: any) => {
           try {
             if (!opts.ha) throw new Error("The Home Assistant API is not available (no Supervisor token).");
+            const env = { workDir: opts.workDir ?? null };
+            const prepared = t.prepare ? await t.prepare(opts.ha, args, env) : undefined;
             if (!t.readOnly && !t.readOnlyCall?.(args)) {
-              const d = await session.decide(t, args, t.summary(args), gone.signal);
+              // The approval card shows the call and, where the tool can tell, what it will change.
+              const shown = prepared?.preview !== undefined ? { ...args, changes: prepared.preview } : args;
+              const d = await session.decide(t, shown, t.summary(args), gone.signal);
               if (!d.ok) return { content: [{ type: "text" as const, text: d.reason }], isError: true };
               if (gone.signal.aborted) throw new Error("The request was cancelled.");
             }
-            const result = await t.run(opts.ha, args, { workDir: opts.workDir ?? null });
+            const result = await t.run(opts.ha, args, env, prepared?.data);
             return { content: [{ type: "text" as const, text: formatResult(result ?? { ok: true }) }] };
           } catch (e: any) {
             return { content: [{ type: "text" as const, text: `Error: ${e?.message ?? e}` }], isError: true };

@@ -18,7 +18,12 @@ export interface HaTool<S extends z.ZodRawShape = z.ZodRawShape> {
   input: S;
   /** One line shown on the approval card, e.g. "light.turn_on → light.kitchen". */
   summary(args: z.infer<z.ZodObject<S>>): string;
-  run(ha: HassClient, args: z.infer<z.ZodObject<S>>, env: ToolEnv): Promise<unknown>;
+  /**
+   * Optional: read and check what the call will do before the user is asked. `preview` is
+   * shown on the approval card; `data` is handed to run, so what runs is what was approved.
+   */
+  prepare?(ha: HassClient, args: z.infer<z.ZodObject<S>>, env: ToolEnv): Promise<{ preview?: unknown; data?: unknown }>;
+  run(ha: HassClient, args: z.infer<z.ZodObject<S>>, env: ToolEnv, prepared?: unknown): Promise<unknown>;
 }
 
 /** What tools may use besides Home Assistant itself. */

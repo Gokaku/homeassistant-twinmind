@@ -17,6 +17,9 @@ const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "tm-config-"));
 /** When set, decide() waits for the request's abort signal instead of answering. */
 let waitForAbort: ((aborted: boolean) => void) | null = null;
 const asked: string[] = [];
+const askedArgs: any[] = [];
+/** Runs while the approval is pending (the user has not answered yet). */
+let duringDecide: (() => void) | null = null;
 
 beforeAll(async () => {
   client = new HassClient({ ...(await ha.listen()), token: ha.token, timeoutMs: 3000 });
@@ -27,8 +30,10 @@ beforeAll(async () => {
       session: (t) =>
         t === TOKEN
           ? {
-              decide: async (tool, _args, summary, signal) => {
+              decide: async (tool, args, summary, signal) => {
                 asked.push(`${tool.name}: ${summary}`);
+                askedArgs.push(args);
+                duringDecide?.();
                 if (waitForAbort) {
                   const report = waitForAbort;
                   await new Promise<void>((r) => signal?.addEventListener("abort", () => r(), { once: true }));
@@ -215,6 +220,8 @@ describe("Home Assistant MCP endpoint", () => {
     const saved = JSON.parse(text(await c.callTool({ name: "ha_save_dashboard", arguments: {} })));
     expect(saved).toMatchObject({ saved: true, views: [{ title: "Home", cards: 2 }] });
     expect(asked).toEqual(["ha_save_dashboard: save dashboard lovelace from its file"]);
+    // The approval card says what changes.
+    expect(askedArgs.at(-1).changes).toEqual(['changed view "Home"', "changed dashboard settings"]);
     expect(ha.state.dashboards.lovelace.views[0].cards[1]).toEqual({ type: "button", entity: "script.vacuum_rooms" });
     // A second edit without exporting again is not refused (Home Assistant stores it normalized).
     const again = JSON.parse(fs.readFileSync(exp.file, "utf8"));
@@ -223,6 +230,31 @@ describe("Home Assistant MCP endpoint", () => {
     const second: any = await c.callTool({ name: "ha_save_dashboard", arguments: {} });
     expect(second.isError).toBeFalsy();
     expect(ha.state.dashboards.lovelace.title).toBe("Home");
+    await c.close();
+  });
+
+  it("saves exactly what was approved, even if the file changes while the user decides", async () => {
+    const c = await connect();
+    nextDecision = { ok: true };
+    const exp = JSON.parse(text(await c.callTool({ name: "ha_export_dashboard", arguments: {} })));
+    const cfg = JSON.parse(fs.readFileSync(exp.file, "utf8"));
+    cfg.views.push({ title: "Approved", cards: [] });
+    fs.writeFileSync(exp.file, JSON.stringify(cfg));
+    duringDecide = () => fs.writeFileSync(exp.file, JSON.stringify({ views: [{ title: "Swapped in" }] }));
+    try {
+      await c.callTool({ name: "ha_save_dashboard", arguments: {} });
+    } finally {
+      duringDecide = null;
+    }
+    expect(askedArgs.at(-1).changes).toEqual(['new view "Approved"']);
+    expect(ha.state.dashboards.lovelace.views.map((v: any) => v.title)).toContain("Approved");
+    expect(ha.state.dashboards.lovelace.views.map((v: any) => v.title)).not.toContain("Swapped in");
+    // Problems with the file show up before the user is asked.
+    asked.length = 0;
+    fs.writeFileSync(exp.file, "{ broken");
+    const bad: any = await c.callTool({ name: "ha_save_dashboard", arguments: { force: true } });
+    expect(bad.isError).toBe(true);
+    expect(asked).toEqual([]);
     await c.close();
   });
 
@@ -243,10 +275,11 @@ describe("Home Assistant MCP endpoint", () => {
     nextDecision = { ok: true };
     const exp = JSON.parse(text(await c.callTool({ name: "ha_export_dashboard", arguments: {} })));
     ha.state.dashboards.lovelace.views.push({ title: "Made in the UI meanwhile" });
+    const before = JSON.stringify(ha.state.dashboards.lovelace);
     const r: any = await c.callTool({ name: "ha_save_dashboard", arguments: {} });
     expect(r.isError).toBe(true);
     expect(text(r)).toContain("changed in Home Assistant after the export");
-    expect(ha.state.dashboards.lovelace.views).toHaveLength(2);
+    expect(JSON.stringify(ha.state.dashboards.lovelace)).toBe(before);
     // Not JSON / not a dashboard: refused without quoting the file.
     fs.writeFileSync(exp.file, "api_key: very-secret");
     const bad: any = await c.callTool({ name: "ha_save_dashboard", arguments: { force: true } });
