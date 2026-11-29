@@ -249,6 +249,19 @@ describe("Home Assistant MCP endpoint", () => {
     expect(askedArgs.at(-1).changes).toEqual(['new view "Approved"']);
     expect(ha.state.dashboards.lovelace.views.map((v: any) => v.title)).toContain("Approved");
     expect(ha.state.dashboards.lovelace.views.map((v: any) => v.title)).not.toContain("Swapped in");
+    // A change made in Home Assistant while the approval is pending is not overwritten.
+    const exp2 = JSON.parse(text(await c.callTool({ name: "ha_export_dashboard", arguments: {} })));
+    fs.writeFileSync(exp2.file, JSON.stringify({ views: [{ title: "From the assistant" }] }));
+    duringDecide = () => ha.state.dashboards.lovelace.views.push({ title: "Made in the UI while asked" });
+    let raced: any;
+    try {
+      raced = await c.callTool({ name: "ha_save_dashboard", arguments: {} });
+    } finally {
+      duringDecide = null;
+    }
+    expect(raced.isError).toBe(true);
+    expect(text(raced)).toContain("while waiting for approval");
+    expect(ha.state.dashboards.lovelace.views.map((v: any) => v.title)).toContain("Made in the UI while asked");
     // Problems with the file show up before the user is asked.
     asked.length = 0;
     fs.writeFileSync(exp.file, "{ broken");
