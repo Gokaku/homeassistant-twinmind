@@ -65,6 +65,23 @@ async function current(ha: HassClient, name: string): Promise<any> {
   }
 }
 
+/** What a save changes, view by view, for the approval card. */
+export function changes(before: any, after: any): string[] {
+  const label = (v: any, i: number) => `"${v?.title ?? v?.path ?? `view ${i + 1}`}"`;
+  const a: any[] = Array.isArray(before?.views) ? before.views : [];
+  const b: any[] = Array.isArray(after?.views) ? after.views : [];
+  const out: string[] = [];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if (i >= a.length) out.push(`new view ${label(b[i], i)}`);
+    else if (i >= b.length) out.push(`removed view ${label(a[i], i)}`);
+    else if (JSON.stringify(a[i]) !== JSON.stringify(b[i])) out.push(`changed view ${label(b[i], i)}`);
+  }
+  const { views: _a, ...restA } = before ?? {};
+  const { views: _b, ...restB } = after ?? {};
+  if (JSON.stringify(restA) !== JSON.stringify(restB)) out.push("changed dashboard settings");
+  return out.length ? out : ["no changes"];
+}
+
 function outline(config: any) {
   const views: any[] = Array.isArray(config?.views) ? config.views : [];
   return views.map((v, i) => ({ index: i, title: v?.title ?? v?.path ?? `view ${i}`, path: v?.path, cards: Array.isArray(v?.cards) ? v.cards.length : undefined, sections: Array.isArray(v?.sections) ? v.sections.length : undefined }));
@@ -100,7 +117,8 @@ export const DASHBOARD_TOOLS: HaTool<any>[] = [
     readOnly: false,
     input: { dashboard: dashboardArg, force: z.boolean().default(false) },
     summary: (a) => `save dashboard ${a.dashboard ?? "lovelace"} from its file${a.force ? " (overwriting changes made since the export)" : ""}`,
-    async run(ha, a, env) {
+    // Read and check the file before the user is asked, show what changes, and save exactly that.
+    async prepare(ha, a, env) {
       const name: string = (a as any).dashboard ?? "lovelace";
       const dir = await dashboardDir(env);
       const file = path.join(dir, `${name}.json`);
@@ -117,14 +135,16 @@ export const DASHBOARD_TOOLS: HaTool<any>[] = [
       }
       if (!config || typeof config !== "object" || Array.isArray(config) || (!Array.isArray(config.views) && !config.strategy))
         throw new Error("The file must hold a dashboard configuration: an object with a views list (or a strategy).");
+      const now = await current(ha, name);
       const base = (await fs.readFile(path.join(dir, `${name}.base`), "utf8").catch(() => "")).trim();
-      if (!(a as any).force) {
-        const now = hashOf(await current(ha, name));
-        if (!base || base !== now)
-          throw new Error(
-            "The dashboard was changed in Home Assistant after the export (or was never exported). Export it again and redo the edit, or save with force: true to overwrite those changes.",
-          );
-      }
+      if (!(a as any).force && (!base || base !== hashOf(now)))
+        throw new Error(
+          "The dashboard was changed in Home Assistant after the export (or was never exported). Export it again and redo the edit, or save with force: true to overwrite those changes.",
+        );
+      return { preview: changes(now, config), data: { name, dir, config } };
+    },
+    async run(ha, _a, _env, prepared) {
+      const { name, dir, config } = prepared as { name: string; dir: string; config: any };
       const url = urlPath(name);
       await ha.command("lovelace/config/save", { ...(url ? { url_path: url } : {}), config });
       // Remember the configuration as Home Assistant now has it (it may store it slightly

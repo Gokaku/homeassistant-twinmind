@@ -6,8 +6,9 @@
   100 KB and more), too big for an assistant to read or send in one tool call. New tools
   go through a file instead: `ha_export_dashboard` writes it to
   `/config/.twinmind/dashboards/<dashboard>.json`, the assistant changes only what it needs
-  there, and `ha_save_dashboard` saves it (with the usual approval). Saving refuses to
-  overwrite changes made in Home Assistant after the export.
+  there, and `ha_save_dashboard` saves it (with the usual approval). The approval card lists
+  which views are new, changed or removed, and exactly the approved version is saved.
+  Saving refuses to overwrite changes made in Home Assistant after the export.
 
 ## 0.6.1
 
