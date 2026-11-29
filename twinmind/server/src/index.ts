@@ -59,7 +59,7 @@ if (!hass && config.devAdminUser && process.env.TWINMIND_DEV_FAKE_HA === "1") {
   console.warn("[twinmind] DEV MODE: using a fake Home Assistant.");
 }
 if (!hass) console.warn("[twinmind] No Supervisor token: Home Assistant tools will report that the API is unavailable.");
-const mcp = await startMcpEndpoint({ ha: hass, gate: chat });
+const mcp = await startMcpEndpoint({ ha: hass, gate: chat, workDir: config.workDir });
 chat.attachMcp(mcp);
 // Codex reads the MCP bearer secret from its environment (bearer_token_env_var).
 process.env.TWINMIND_MCP_SECRET = mcp.secret;

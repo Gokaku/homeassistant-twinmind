@@ -28,6 +28,7 @@ export function createFakeHa(token = "good-token") {
     automations: { "1700": { id: "1700", alias: "Night mode", triggers: [], actions: [] } } as Record<string, any>,
     scripts: { morning_routine: { alias: "Morning routine", sequence: [] } } as Record<string, any>,
     serviceCalls: [] as any[],
+    dashboards: { lovelace: { views: [{ title: "Home", cards: [{ type: "entities", entities: ["light.kitchen"] }] }] } } as Record<string, any>,
     requests: [] as string[],
     wsCommands: [] as any[],
   };
@@ -135,6 +136,13 @@ export function createFakeHa(token = "good-token") {
           if ("area_id" in m) d.area_id = m.area_id;
           return ok(d);
         }
+        case "lovelace/config": {
+          const d = state.dashboards[m.url_path ?? "lovelace"];
+          return d ? ok(JSON.parse(JSON.stringify(d))) : err("No config found.");
+        }
+        case "lovelace/config/save":
+          state.dashboards[m.url_path ?? "lovelace"] = m.config;
+          return ok(null);
         case "config/area_registry/create":
           state.areas.push({ area_id: String(m.name).toLowerCase().replace(/\W+/g, "_"), name: m.name });
           return ok(state.areas[state.areas.length - 1]);

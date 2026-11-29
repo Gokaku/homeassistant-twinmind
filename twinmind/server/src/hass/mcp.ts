@@ -40,7 +40,7 @@ function sameSecret(a: string, b: string): boolean {
  * on a loopback-only port that the ingress never reaches.
  * URL: http://127.0.0.1:<port>/mcp/<conversation token>, header Authorization: Bearer <secret>.
  */
-export async function startMcpEndpoint(opts: { ha: HassClient | null; gate: ToolGate; port?: number }): Promise<McpEndpoint> {
+export async function startMcpEndpoint(opts: { ha: HassClient | null; gate: ToolGate; port?: number; workDir?: string }): Promise<McpEndpoint> {
   const secret = randomBytes(32).toString("hex");
 
   const server = http.createServer(async (req, res) => {
@@ -93,7 +93,7 @@ export async function startMcpEndpoint(opts: { ha: HassClient | null; gate: Tool
               if (!d.ok) return { content: [{ type: "text" as const, text: d.reason }], isError: true };
               if (gone.signal.aborted) throw new Error("The request was cancelled.");
             }
-            const result = await t.run(opts.ha, args);
+            const result = await t.run(opts.ha, args, { workDir: opts.workDir ?? null });
             return { content: [{ type: "text" as const, text: formatResult(result ?? { ok: true }) }] };
           } catch (e: any) {
             return { content: [{ type: "text" as const, text: `Error: ${e?.message ?? e}` }], isError: true };
