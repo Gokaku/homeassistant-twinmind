@@ -54,9 +54,15 @@ async function writeAtomic(file: string, text: string) {
   await fs.rename(tmp, file);
 }
 
+/** The dashboard's saved configuration, or null if it has none yet (a new dashboard). */
 async function current(ha: HassClient, name: string): Promise<any> {
   const url = urlPath(name);
-  return ha.command("lovelace/config", url ? { url_path: url } : {});
+  try {
+    return await ha.command("lovelace/config", url ? { url_path: url } : {});
+  } catch (e: any) {
+    if (e?.code === "config_not_found") return null;
+    throw e;
+  }
 }
 
 function outline(config: any) {
@@ -78,7 +84,8 @@ export const DASHBOARD_TOOLS: HaTool<any>[] = [
       const config = await current(ha, name);
       const dir = await dashboardDir(env);
       const file = path.join(dir, `${name}.json`);
-      const text = JSON.stringify(config, null, 2) + "\n";
+      // A new dashboard has no configuration yet: start from an empty one.
+      const text = JSON.stringify(config ?? { views: [] }, null, 2) + "\n";
       await writeAtomic(file, text);
       // What was exported: saving refuses to overwrite changes made in Home Assistant since.
       await writeAtomic(path.join(dir, `${name}.base`), hashOf(config) + "\n");
@@ -120,7 +127,9 @@ export const DASHBOARD_TOOLS: HaTool<any>[] = [
       }
       const url = urlPath(name);
       await ha.command("lovelace/config/save", { ...(url ? { url_path: url } : {}), config });
-      await writeAtomic(path.join(dir, `${name}.base`), hashOf(config) + "\n");
+      // Remember the configuration as Home Assistant now has it (it may store it slightly
+      // differently from what was sent), so the next save is not refused by mistake.
+      await writeAtomic(path.join(dir, `${name}.base`), hashOf(await current(ha, name)) + "\n");
       return { saved: true, dashboard: name, views: outline(config) };
     },
   },
