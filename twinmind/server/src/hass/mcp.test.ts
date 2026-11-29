@@ -210,11 +210,31 @@ describe("Home Assistant MCP endpoint", () => {
     // The assistant edits only what changes, with its file tools.
     const cfg = JSON.parse(fs.readFileSync(exp.file, "utf8"));
     cfg.views[0].cards.push({ type: "button", entity: "script.vacuum_rooms" });
+    cfg.title = "My home"; // a key after "views": Home Assistant stores the keys in another order
     fs.writeFileSync(exp.file, JSON.stringify(cfg, null, 2));
     const saved = JSON.parse(text(await c.callTool({ name: "ha_save_dashboard", arguments: {} })));
     expect(saved).toMatchObject({ saved: true, views: [{ title: "Home", cards: 2 }] });
     expect(asked).toEqual(["ha_save_dashboard: save dashboard lovelace from its file"]);
     expect(ha.state.dashboards.lovelace.views[0].cards[1]).toEqual({ type: "button", entity: "script.vacuum_rooms" });
+    // A second edit without exporting again is not refused (Home Assistant stores it normalized).
+    const again = JSON.parse(fs.readFileSync(exp.file, "utf8"));
+    again.title = "Home";
+    fs.writeFileSync(exp.file, JSON.stringify(again, null, 2));
+    const second: any = await c.callTool({ name: "ha_save_dashboard", arguments: {} });
+    expect(second.isError).toBeFalsy();
+    expect(ha.state.dashboards.lovelace.title).toBe("Home");
+    await c.close();
+  });
+
+  it("starts a new dashboard without a configuration from an empty one", async () => {
+    const c = await connect();
+    nextDecision = { ok: true };
+    const exp = JSON.parse(text(await c.callTool({ name: "ha_export_dashboard", arguments: { dashboard: "dashboard-new" } })));
+    expect(JSON.parse(fs.readFileSync(exp.file, "utf8"))).toEqual({ views: [] });
+    fs.writeFileSync(exp.file, JSON.stringify({ views: [{ title: "Vacuum", cards: [] }] }));
+    const saved: any = await c.callTool({ name: "ha_save_dashboard", arguments: { dashboard: "dashboard-new" } });
+    expect(saved.isError).toBeFalsy();
+    expect(ha.state.dashboards["dashboard-new"].views[0].title).toBe("Vacuum");
     await c.close();
   });
 

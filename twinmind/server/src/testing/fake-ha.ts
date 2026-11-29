@@ -138,10 +138,12 @@ export function createFakeHa(token = "good-token") {
         }
         case "lovelace/config": {
           const d = state.dashboards[m.url_path ?? "lovelace"];
-          return d ? ok(JSON.parse(JSON.stringify(d))) : err("No config found.");
+          if (!d) return ws.send(JSON.stringify({ id: m.id, type: "result", success: false, error: { code: "config_not_found", message: "No config found." } }));
+          return ok(JSON.parse(JSON.stringify(d)));
         }
         case "lovelace/config/save":
-          state.dashboards[m.url_path ?? "lovelace"] = m.config;
+          // Like Home Assistant, store it normalized (here: keys sorted), not byte for byte.
+          state.dashboards[m.url_path ?? "lovelace"] = Object.fromEntries(Object.entries(m.config).sort(([a], [b]) => a.localeCompare(b)));
           return ok(null);
         case "config/area_registry/create":
           state.areas.push({ area_id: String(m.name).toLowerCase().replace(/\W+/g, "_"), name: m.name });
