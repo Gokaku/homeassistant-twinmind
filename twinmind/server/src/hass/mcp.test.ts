@@ -1,5 +1,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createFakeHa } from "../testing/fake-ha.js";
 import { HassClient } from "./client.js";
@@ -10,6 +13,7 @@ let client: HassClient;
 let endpoint: McpEndpoint;
 const TOKEN = "conversation-token-123456";
 let nextDecision: GateDecision = { ok: true };
+const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "tm-config-"));
 /** When set, decide() waits for the request's abort signal instead of answering. */
 let waitForAbort: ((aborted: boolean) => void) | null = null;
 const asked: string[] = [];
@@ -18,6 +22,7 @@ beforeAll(async () => {
   client = new HassClient({ ...(await ha.listen()), token: ha.token, timeoutMs: 3000 });
   endpoint = await startMcpEndpoint({
     ha: client,
+    workDir,
     gate: {
       session: (t) =>
         t === TOKEN
@@ -191,6 +196,62 @@ describe("Home Assistant MCP endpoint", () => {
       "ha_rest: POST /services/light/turn_on",
     ]);
     nextDecision = { ok: true };
+    await c.close();
+  });
+
+  it("edits big dashboards through a file: export, edit, save", async () => {
+    const c = await connect();
+    nextDecision = { ok: true };
+    asked.length = 0;
+    const exp = JSON.parse(text(await c.callTool({ name: "ha_export_dashboard", arguments: {} })));
+    expect(exp.file).toBe(path.join(workDir, ".twinmind/dashboards/lovelace.json"));
+    expect(exp.views).toEqual([{ index: 0, title: "Home", cards: 1 }]);
+    expect(asked).toEqual([]); // exporting needs no approval
+    // The assistant edits only what changes, with its file tools.
+    const cfg = JSON.parse(fs.readFileSync(exp.file, "utf8"));
+    cfg.views[0].cards.push({ type: "button", entity: "script.vacuum_rooms" });
+    fs.writeFileSync(exp.file, JSON.stringify(cfg, null, 2));
+    const saved = JSON.parse(text(await c.callTool({ name: "ha_save_dashboard", arguments: {} })));
+    expect(saved).toMatchObject({ saved: true, views: [{ title: "Home", cards: 2 }] });
+    expect(asked).toEqual(["ha_save_dashboard: save dashboard lovelace from its file"]);
+    expect(ha.state.dashboards.lovelace.views[0].cards[1]).toEqual({ type: "button", entity: "script.vacuum_rooms" });
+    await c.close();
+  });
+
+  it("does not overwrite dashboard changes made in Home Assistant after the export", async () => {
+    const c = await connect();
+    nextDecision = { ok: true };
+    const exp = JSON.parse(text(await c.callTool({ name: "ha_export_dashboard", arguments: {} })));
+    ha.state.dashboards.lovelace.views.push({ title: "Made in the UI meanwhile" });
+    const r: any = await c.callTool({ name: "ha_save_dashboard", arguments: {} });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("changed in Home Assistant after the export");
+    expect(ha.state.dashboards.lovelace.views).toHaveLength(2);
+    // Not JSON / not a dashboard: refused without quoting the file.
+    fs.writeFileSync(exp.file, "api_key: very-secret");
+    const bad: any = await c.callTool({ name: "ha_save_dashboard", arguments: { force: true } });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).not.toContain("very-secret");
+    await c.close();
+  });
+
+  it("does not follow symlinks in the dashboard folder", async () => {
+    const c = await connect();
+    const target = path.join(workDir, "configuration.yaml");
+    fs.writeFileSync(target, "homeassistant:\n");
+    ha.state.dashboards.evil = { views: [{ title: "x" }] };
+    const file = path.join(workDir, ".twinmind/dashboards/evil.json");
+    fs.symlinkSync(target, file);
+    const r: any = await c.callTool({ name: "ha_export_dashboard", arguments: { dashboard: "evil" } });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("must be a plain file");
+    expect(fs.readFileSync(target, "utf8")).toBe("homeassistant:\n");
+    const s: any = await c.callTool({ name: "ha_save_dashboard", arguments: { dashboard: "evil", force: true } });
+    expect(s.isError).toBe(true);
+    expect(text(s)).toContain("must be a plain file");
+    expect(ha.state.dashboards.evil).toEqual({ views: [{ title: "x" }] });
+    const traversal: any = await c.callTool({ name: "ha_export_dashboard", arguments: { dashboard: "../../etc" } });
+    expect(traversal.isError).toBe(true);
     await c.close();
   });
 

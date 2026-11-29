@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { HassClient } from "./client.js";
 import { classifyRaw } from "./raw.js";
+import { DASHBOARD_TOOLS } from "./dashboards.js";
 
 /**
  * Home Assistant tools offered to both assistants (over MCP).
@@ -17,7 +18,13 @@ export interface HaTool<S extends z.ZodRawShape = z.ZodRawShape> {
   input: S;
   /** One line shown on the approval card, e.g. "light.turn_on → light.kitchen". */
   summary(args: z.infer<z.ZodObject<S>>): string;
-  run(ha: HassClient, args: z.infer<z.ZodObject<S>>): Promise<unknown>;
+  run(ha: HassClient, args: z.infer<z.ZodObject<S>>, env: ToolEnv): Promise<unknown>;
+}
+
+/** What tools may use besides Home Assistant itself. */
+export interface ToolEnv {
+  /** The configuration folder (/config), for tools that work through files there. */
+  workDir: string | null;
 }
 
 const MAX_RESULT_CHARS = 60_000;
@@ -491,6 +498,7 @@ export const HA_TOOLS: HaTool<any>[] = [
       return ha.rest(a.method, a.path, a.body);
     },
   }),
+  ...DASHBOARD_TOOLS,
 ];
 
 export function formatResult(value: unknown): string {

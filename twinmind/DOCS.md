@@ -117,6 +117,14 @@ delete the notes there yourself.
 They are part of `/config`, so Home Assistant backups include them. Assistants that may edit
 `/config` without asking can also change these files.
 
+## Dashboards
+
+Dashboards are edited through a file: the assistant exports the dashboard to
+`/config/.twinmind/dashboards/<dashboard>.json`, changes only what is needed, and saves it
+back (a change like any other, so it follows the chat's mode). If the dashboard was changed
+in Home Assistant in between, saving is refused instead of overwriting your changes. Never
+give an assistant an access token for this.
+
 ## Sub-agents
 
 Both assistants can hand parts of a bigger task to sub-agents that work in parallel (Claude:
