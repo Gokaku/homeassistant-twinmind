@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -123,11 +124,22 @@ export const DASHBOARD_TOOLS: HaTool<any>[] = [
       const dir = await dashboardDir(env);
       const file = path.join(dir, `${name}.json`);
       if (!(await plainFile(file))) throw new Error(`${file} does not exist. Call ha_export_dashboard first.`);
-      const st = await fs.stat(file);
-      if (st.size > MAX_BYTES) throw new Error(`${file} is larger than ${MAX_BYTES / 1024 / 1024} MB.`);
+      // Opened without following a symlink, so it cannot be swapped for one after the check.
+      const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => {
+        throw new Error(`${file} must be a plain file.`);
+      });
+      let raw: string;
+      try {
+        const st = await handle.stat();
+        if (!st.isFile()) throw new Error(`${file} must be a plain file.`);
+        if (st.size > MAX_BYTES) throw new Error(`${file} is larger than ${MAX_BYTES / 1024 / 1024} MB.`);
+        raw = await handle.readFile("utf8");
+      } finally {
+        await handle.close();
+      }
       let config: any;
       try {
-        config = JSON.parse(await fs.readFile(file, "utf8"));
+        config = JSON.parse(raw);
       } catch (e: any) {
         // Position only: the message can quote the file's content.
         const at = /position (\d+)/.exec(String(e?.message))?.[1];
@@ -141,10 +153,13 @@ export const DASHBOARD_TOOLS: HaTool<any>[] = [
         throw new Error(
           "The dashboard was changed in Home Assistant after the export (or was never exported). Export it again and redo the edit, or save with force: true to overwrite those changes.",
         );
-      return { preview: changes(now, config), data: { name, dir, config } };
+      return { preview: changes(now, config), data: { name, dir, config, seen: hashOf(now), force: !!(a as any).force } };
     },
     async run(ha, _a, _env, prepared) {
-      const { name, dir, config } = prepared as { name: string; dir: string; config: any };
+      const { name, dir, config, seen, force } = prepared as { name: string; dir: string; config: any; seen: string; force: boolean };
+      // The user may have changed the dashboard while the approval was pending.
+      if (!force && hashOf(await current(ha, name)) !== seen)
+        throw new Error("The dashboard was changed in Home Assistant while waiting for approval. Export it again and redo the edit.");
       const url = urlPath(name);
       await ha.command("lovelace/config/save", { ...(url ? { url_path: url } : {}), config });
       // Remember the configuration as Home Assistant now has it (it may store it slightly
