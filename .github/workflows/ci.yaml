@@ -1,8 +1,9 @@
 name: CI
 
+# Manual only, to save Actions minutes: test locally, and start this from the Actions tab
+# (or `gh workflow run CI`) when a check of the add-on image is wanted.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
