@@ -14,6 +14,17 @@ function setup() {
 }
 
 describe("project notes and skills from /config", () => {
+  it("skips skills linked outside the project", () => {
+    const { cwd } = setup();
+    const outside = setup();
+    outside.skill(".agents/skills", "private", "name: private");
+    fs.mkdirSync(path.join(cwd, ".agents"));
+    fs.symlinkSync(path.join(outside.cwd, ".agents/skills"), path.join(cwd, ".agents/skills"), "junction");
+    expect(findSkills(cwd)).toEqual([]);
+    fs.rmSync(cwd, { recursive: true });
+    fs.rmSync(outside.cwd, { recursive: true });
+  });
+
   it("reads name and description from the front matter", () => {
     expect(skillMeta('---\nname: glass-cards\ndescription: "Glass cards theme"\n---\nx')).toEqual({ name: "glass-cards", description: "Glass cards theme" });
     expect(skillMeta("no front matter")).toEqual({});

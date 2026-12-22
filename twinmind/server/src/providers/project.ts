@@ -24,8 +24,16 @@ export interface Skill {
   root: (typeof SKILL_ROOTS)[number];
 }
 
-function readSmall(file: string, max: number): string | null {
+function projectPath(cwd: string, file: string): string {
+  const real = fs.realpathSync(file);
+  const rel = path.relative(fs.realpathSync(cwd), real);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error("Outside project");
+  return real;
+}
+
+function readSmall(cwd: string, file: string, max: number): string | null {
   try {
+    file = projectPath(cwd, file);
     const st = fs.statSync(file);
     if (!st.isFile()) return null;
     const fd = fs.openSync(file, "r");
@@ -57,14 +65,14 @@ export function findSkills(cwd: string): Skill[] {
   for (const root of SKILL_ROOTS) {
     let dirs: string[];
     try {
-      dirs = fs.readdirSync(path.join(cwd, root)).sort();
+      dirs = fs.readdirSync(projectPath(cwd, path.join(cwd, root))).sort();
     } catch {
       continue;
     }
     for (const dir of dirs) {
       if (out.length >= MAX_SKILLS) return out;
       const file = path.join(cwd, root, dir, "SKILL.md");
-      const text = readSmall(file, 4000);
+      const text = readSmall(cwd, file, 4000);
       if (text === null) continue;
       const meta = skillMeta(text);
       out.push({
@@ -86,7 +94,7 @@ export function projectContext(cwd: string, native: { notes: readonly string[]; 
   const parts: string[] = [];
   const seen = new Set<string>();
   for (const name of NOTE_FILES) {
-    const text = readSmall(path.join(cwd, name), MAX_NOTE_CHARS)?.trim();
+    const text = readSmall(cwd, path.join(cwd, name), MAX_NOTE_CHARS)?.trim();
     if (!text || seen.has(text)) continue;
     seen.add(text);
     if (native.notes.includes(name)) continue;

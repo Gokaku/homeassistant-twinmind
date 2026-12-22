@@ -40,6 +40,7 @@ export interface SteerInput {
 
 export interface TurnContext {
   prompt: string;
+  hasHandoff?: boolean;
   attachments: StoredUpload[];
   mode: string;
   model?: string;

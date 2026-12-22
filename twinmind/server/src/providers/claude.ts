@@ -14,6 +14,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import type { AuthState, ChatMessage, ModeInfo, ModelInfo, Part, ToolKind } from "../protocol.js";
 import { HA_TOOLS } from "../hass/tools.js";
@@ -67,13 +68,12 @@ const FALLBACK_MODELS: ModelInfo[] = [
   { id: "haiku", label: "Haiku" },
 ].map((m) => withEfforts(m, ALL_EFFORTS));
 
-function withEfforts(m: ModelInfo, levels: string[]): ModelInfo {
+function withEfforts(m: ModelInfo, levels: string[], resolved = m.id): ModelInfo {
   if (!levels.length) return m;
   return {
     ...m,
     efforts: levels.map((id) => ({ id, label: effortLabel(id) })),
-    // The API's own default effort.
-    defaultEffort: levels.includes("high") ? "high" : levels[levels.length - 1],
+    defaultEffort: /^claude-(opus|sonnet)-5-6$/.test(resolved) && levels.includes("medium") ? "medium" : levels.includes("high") ? "high" : levels[levels.length - 1],
   };
 }
 
@@ -96,6 +96,7 @@ export function modelsFromSdk(list: SdkModelInfo[]): ModelInfo[] {
       withEfforts(
         { id: m.value, label: m.displayName || m.value, description: m.description || undefined, isDefault: !!defaultId && resolved === defaultId },
         m.supportsEffort ? (m.supportedEffortLevels ?? []) : [],
+        resolved,
       ),
     );
   }
@@ -165,7 +166,7 @@ export function sessionOnly(suggestions: PermissionUpdate[] | undefined): Permis
 }
 
 /** A user message for Claude Code: images as content blocks, other files referenced by path. */
-function userMessage(prompt: string, attachments: StoredUpload[], uuid: string): SDKUserMessage {
+function userMessage(prompt: string, attachments: StoredUpload[], uuid: string, human = true): SDKUserMessage {
   const images = attachments.filter((a) => /^image\/(png|jpeg|gif|webp)$/.test(a.mediaType));
   const others = attachments.filter((a) => !images.includes(a));
   let text = prompt;
@@ -174,6 +175,7 @@ function userMessage(prompt: string, attachments: StoredUpload[], uuid: string):
   }
   return {
     type: "user",
+    ...(human ? { origin: { kind: "human" as const } } : {}),
     uuid: uuid as `${string}-${string}-${string}-${string}-${string}`,
     parent_tool_use_id: null,
     message: {
@@ -232,7 +234,7 @@ export class ClaudeProvider implements Provider {
     try {
       q = query({
         prompt: idle(),
-        options: { cwd: this.opts.cwd, env: agentEnv(), pathToClaudeCodeExecutable: this.bin ?? undefined, settingSources: [] },
+        options: { cwd: this.opts.cwd, strictMcpConfig: true, env: agentEnv(), pathToClaudeCodeExecutable: this.bin ?? undefined, settingSources: [] },
       });
       let timer: NodeJS.Timeout | undefined;
       const list = await Promise.race([
@@ -265,7 +267,7 @@ export class ClaudeProvider implements Provider {
     const bin = this.bin;
     if (!bin) return { state: "unavailable", reason: "Claude Code binary not found" };
     const value = await new Promise<AuthState>((resolve) => {
-      const p = spawn(bin, ["auth", "status"], { env: agentEnv(), stdio: ["ignore", "pipe", "pipe"] });
+      const p = spawn(bin, ["auth", "status"], { cwd: os.homedir(), env: agentEnv(), stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
       p.stdout.on("data", (d) => (out += d));
       const t = setTimeout(() => p.kill(), 10_000);
@@ -292,6 +294,7 @@ export class ClaudeProvider implements Provider {
     // `claude auth login` needs a terminal; `script` gives it a pseudo-terminal.
     const cmd = `${JSON.stringify(bin)} auth login --claudeai`;
     const proc = spawn("script", ["-qfc", cmd, "/dev/null"], {
+      cwd: os.homedir(),
       env: agentEnv({ BROWSER: "/bin/false", TERM: "xterm-256color", COLUMNS: "500" }),
       stdio: ["pipe", "pipe", "pipe"],
       detached: true, // own process group, so we can stop `script` and `claude` together
@@ -358,7 +361,7 @@ export class ClaudeProvider implements Provider {
     const bin = this.bin;
     if (!bin) return;
     await new Promise<void>((resolve) => {
-      const p = spawn(bin, ["auth", "logout"], { env: agentEnv(), stdio: "ignore" });
+      const p = spawn(bin, ["auth", "logout"], { cwd: os.homedir(), env: agentEnv(), stdio: "ignore" });
       p.on("close", () => resolve());
       p.on("error", () => resolve());
     });
@@ -366,12 +369,14 @@ export class ClaudeProvider implements Provider {
   }
 
   async run(ctx: TurnContext): Promise<{ status: "completed" | "interrupted" }> {
+    if (ctx.signal.aborted) return { status: "interrupted" };
+    const { model, effort } = pickModel(await this.models(), ctx.model, ctx.effort);
+    if (ctx.signal.aborted) return { status: "interrupted" };
     const abortController = new AbortController();
     const onAbort = () => abortController.abort();
     ctx.signal.addEventListener("abort", onAbort, { once: true });
 
     const mode = ctx.mode as PermissionMode;
-    const { model, effort } = pickModel(await this.models(), ctx.model, ctx.effort);
     const st: StreamState = {
       toolParts: new Map(),
       streamed: new Set(), // assistant message ids we received stream events for
@@ -382,7 +387,7 @@ export class ClaudeProvider implements Provider {
     const canUseTool: CanUseTool = async (toolName, input, options) => {
       const id = options.toolUseID || randomUUID();
       // Claude asks the user a multiple-choice question: show it, return the answers.
-      if (toolName === "AskUserQuestion") {
+      if (toolName === "AskUserQuestion" && !options.autoModeUnchecked) {
         const qs: any[] = Array.isArray((input as any)?.questions) ? (input as any).questions : [];
         const answers = await ctx.requestInput({
           partId: `${id}:q`,
@@ -409,24 +414,24 @@ export class ClaudeProvider implements Provider {
         kind: kindOf(toolName),
         title: toolTitle(toolName, input),
         input,
-        reason: options.decisionReason || (options as any).description,
+        reason: options.autoModeUnchecked ? "Auto mode's safety check did not run. Approval applies to this call only." : options.decisionReason || (options as any).description,
         // Claude can withdraw the question (e.g. the turn moved on): close the card then.
         signal: options.signal,
       });
       if (decision === "deny") return { behavior: "deny", message: "The user declined this action.", toolUseID: id };
       // When Claude says a standing rule would grant more than this action, "Always" means once.
-      const remember = decision === "allow-session" && !options.suppressAlwaysAllowRule;
+      const remember = decision === "allow-session" && !options.autoModeUnchecked && !options.suppressAlwaysAllowRule;
       return {
         behavior: "allow",
         updatedInput: input,
-        updatedPermissions: remember ? sessionOnly(options.suggestions) : undefined,
+        ...(remember ? { updatedPermissions: sessionOnly(options.suggestions) } : {}),
         toolUseID: id,
       };
     };
 
     // The input stays open for the whole turn: messages the user sends meanwhile go into it.
     const firstUuid = randomUUID();
-    const outbox: SDKUserMessage[] = [userMessage(ctx.prompt, ctx.attachments, firstUuid)];
+    const outbox: SDKUserMessage[] = [userMessage(ctx.prompt, ctx.attachments, firstUuid, !ctx.hasHandoff)];
     let wake: (() => void) | null = null;
     let closed = false;
     const finish = () => {
@@ -457,7 +462,11 @@ export class ClaudeProvider implements Provider {
     });
 
     // Claude refuses bypass mode as root unless told it is in a sandbox (the add-on container).
-    const env = agentEnv(mode === "bypassPermissions" ? { IS_SANDBOX: "1" } : {});
+    const env = agentEnv({
+      ...(mode === "bypassPermissions" ? { IS_SANDBOX: "1" } : {}),
+      CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1",
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+    });
 
     const q = query({
       prompt: input(),
@@ -471,6 +480,8 @@ export class ClaudeProvider implements Provider {
         allowDangerouslySkipPermissions: mode === "bypassPermissions",
         includePartialMessages: true,
         canUseTool,
+        askWhenAutoModeCannotCheck: true,
+        strictMcpConfig: true,
         // Twinmind's Home Assistant tools. Approval for changes is enforced by Twinmind's MCP gate,
         // so Claude itself does not prompt for them, except in Auto: there Claude Code's auto-mode
         // classifier reviews each HA change like any other action and allows or blocks it
@@ -506,11 +517,24 @@ export class ClaudeProvider implements Provider {
         }
         this.handle(m, ctx, st);
         if (m.type === "result") {
+          if (m.permission_denials?.some((d) => d.auto_mode_unchecked)) {
+            ctx.emit({ type: "part", part: { type: "notice", id: randomUUID(), level: "warning", text: "Claude skipped actions that Auto mode could not check." } });
+          }
           // Messages steered in too late for this reply get one of their own: keep reading.
           if (pending.size && !resultError && m.subtype === "success" && !m.is_error) continue;
-          // The main model has the largest context window among the models used.
+          ended = true;
+          // Fall back to the largest reported window if the CLI has already closed.
           const windows = Object.values((m as any).modelUsage ?? {}).map((x: any) => Number(x?.contextWindow) || 0);
           if (windows.length) st.contextWindow = Math.max(...windows);
+          try {
+            const usage = await Promise.race([
+              q.getContextUsage({ detail: "summary" }),
+              new Promise<null>((resolve) => setTimeout(resolve, 500, null).unref()),
+            ]);
+            if (usage && Number.isFinite(usage.rawMaxTokens) && usage.rawMaxTokens > 0) st.contextWindow = usage.rawMaxTokens;
+          } catch {
+            /* already closed */
+          }
           this.emitUsage(ctx, st);
           if (m.subtype !== "success" || m.is_error) {
             resultError = (m as any).result || (m as any).errors?.join("\n") || `Claude stopped: ${m.subtype}`;

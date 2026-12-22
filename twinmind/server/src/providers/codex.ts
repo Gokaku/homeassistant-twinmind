@@ -45,7 +45,7 @@ const MODES: (ModeInfo & Policy)[] = [
     id: "auto",
     label: "Auto",
     description:
-      "Works in /config on its own; an automatic reviewer checks risky steps (leaving the sandbox, HA changes) and allows or blocks them. Asks only for sensitive HA commands (users, tokens, Supervisor, backups)",
+      "Works in /config on its own; an automatic reviewer checks risky steps (leaving the sandbox, HA changes) and allows or blocks them. Asks for sensitive HA commands or when the reviewer needs your decision",
     risk: "elevated",
     approvalPolicy: "on-request",
     sandbox: "workspace-write",
@@ -80,7 +80,7 @@ export function modelsFromList(r: any): ModelInfo[] {
     .map((m: any) => {
       const efforts = (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
         .map((e: any) => String(e?.reasoningEffort ?? ""))
-        .filter(Boolean);
+        .filter((id: string) => id && id !== "persistent");
       const descriptions = new Map<string, string>(
         (m.supportedReasoningEfforts ?? []).map((e: any) => [String(e?.reasoningEffort), e?.description]),
       );
@@ -102,6 +102,7 @@ export function modelsFromList(r: any): ModelInfo[] {
 interface ActiveTurn {
   ctx: TurnContext;
   turnId: string | null;
+  pending: [string, any][];
   parts: Map<string, ToolPart>;
   textItems: Set<string>;
   flush: Map<string, NodeJS.Timeout>;
@@ -114,16 +115,18 @@ interface ActiveTurn {
 }
 
 /**
- * Codex reads `.codex/config.toml` from the working directory and its parents, and starts
- * MCP servers defined there as plain commands, outside its sandbox. Anything that can write
+ * Codex can read project config and hooks from the working directory and its parents,
+ * and run commands defined there outside its sandbox. Anything that can write
  * /config (an assistant in an "edit without asking" mode, a custom integration, ...) could
  * plant one, so Codex is not started while such a file exists.
  */
 export function findProjectCodexConfig(cwd: string): string | null {
   let dir = path.resolve(cwd);
   for (;;) {
-    const candidate = path.join(dir, ".codex", "config.toml");
-    if (fs.existsSync(candidate)) return candidate;
+    for (const name of ["config.toml", "hooks.json"]) {
+      const candidate = path.join(dir, ".codex", name);
+      if (fs.existsSync(candidate)) return candidate;
+    }
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -158,7 +161,7 @@ export function threadConfig(mcp: { url: string } | undefined, mode = "untrusted
     // Note: in 0.172 the model catalog still offers the collaboration tools (spawn_agent, ...)
     // with both off; Twinmind ties sub-agents to the turn and stops them when it ends (see
     // trackAgents). Goals are really off (no goal tools are offered).
-    features: { multi_agent: false, multi_agent_v2: false, goals: false },
+    features: { multi_agent: false, multi_agent_v2: false, goals: false, hooks: false, in_app_local_automation: false, mcp_connection_sharing: false },
     ...(mcp
       ? {
           // Twinmind's Home Assistant tools; the bearer secret is read from the app-server's environment.
@@ -200,7 +203,7 @@ export class CodexProvider implements Provider {
    * as soon as it starts, and a Twinmind turn's sub-agents are stopped when it ends.
    */
   private agentRoot = new Map<string, string>(); // sub-agent thread -> thread of its Twinmind turn
-  private agentTurn = new Map<string, string>(); // sub-agent thread -> its running turn
+  private agentTurn = new Map<string, { id: string; rootTurnId?: string; stopped?: boolean }>(); // sub-agent thread -> its running turn
   private parentOf = new Map<string, string | null>(); // thread -> parentThreadId (from thread/read)
 
   constructor(private readonly opts: { cwd: string; bin?: string | null }) {}
@@ -242,7 +245,14 @@ export class CodexProvider implements Provider {
   async models(): Promise<ModelInfo[]> {
     if (this.modelCache && Date.now() - this.modelCache.at < 10 * 60_000) return this.modelCache.models;
     try {
-      const list = modelsFromList(await this.client().call("model/list", {}, 15_000));
+      const data = [];
+      let cursor: string | null = null;
+      do {
+        const page: { data: any[]; nextCursor: string | null } = await this.client().call("model/list", cursor ? { cursor } : {}, 15_000);
+        data.push(...page.data);
+        cursor = page.nextCursor;
+      } while (cursor);
+      const list = modelsFromList({ data });
       if (list.length) this.modelCache = { at: Date.now(), models: list };
       return list;
     } catch {
@@ -266,10 +276,12 @@ export class CodexProvider implements Provider {
   }
 
   async logout(): Promise<void> {
-    await this.client().call("account/logout", {});
+    await this.client().call("account/logout");
+    this.modelCache = null;
   }
 
   async run(ctx: TurnContext): Promise<{ status: "completed" | "interrupted" }> {
+    if (ctx.signal.aborted) return { status: "interrupted" };
     const planted = findProjectCodexConfig(ctx.cwd);
     if (planted) {
       throw new Error(
@@ -282,6 +294,7 @@ export class CodexProvider implements Provider {
     const common = {
       cwd: ctx.cwd,
       approvalPolicy: policy.approvalPolicy,
+      approvalsReviewer: policy.reviewer,
       sandbox: policy.sandbox,
       model,
       // AGENTS.md and the .agents/.codex skills Codex reads itself; CLAUDE.md and .claude/skills not.
@@ -314,6 +327,7 @@ export class CodexProvider implements Provider {
       const turn: ActiveTurn = {
         ctx,
         turnId: null,
+        pending: [],
         parts: new Map(),
         textItems: new Set(),
         flush: new Map(),
@@ -329,17 +343,19 @@ export class CodexProvider implements Provider {
         setTimeout(() => this.turns.get(threadId) === turn && turn.resolve("interrupted"), 5000).unref();
       };
       const cleanup = () => {
+        if (this.turns.get(threadId) !== turn) return;
+        this.turns.delete(threadId);
         this.stopAgentsOf(turn);
-        // Unload the thread: the next turn loads it again with that turn's settings (Codex keeps
-        // a loaded thread's config, e.g. how HA tools are approved, when it is resumed).
+        // Unsubscribe from the thread. Codex may keep it loaded for a while; resuming it applies
+        // the next turn's MCP settings, its new URL included (verified with codex 0.179).
         const unloading = rpc.call("thread/unsubscribe", { threadId }, 10_000).catch(() => {});
         this.unloading.set(threadId, unloading);
         void unloading.finally(() => this.unloading.get(threadId) === unloading && this.unloading.delete(threadId));
         ctx.signal.removeEventListener("abort", onAbort);
         for (const t of turn.flush.values()) clearTimeout(t);
-        this.turns.delete(threadId);
       };
       this.turns.set(threadId, turn);
+      if (ctx.signal.aborted) return turn.resolve("interrupted");
       ctx.signal.addEventListener("abort", onAbort, { once: true });
       rpc
         .call("turn/start", {
@@ -352,9 +368,17 @@ export class CodexProvider implements Provider {
           effort,
         })
         .then((r) => {
-          turn.turnId = r?.turn?.id ?? null;
+          if (this.turns.get(threadId) !== turn) return;
+          if (!r?.turn?.id) throw new Error("Codex did not return a turn id");
+          this.setTurnId(turn, r.turn.id);
           // Only now is the thread real (persisted by Codex): remember it for this chat.
           ctx.emit({ type: "native-id", id: threadId });
+          for (const [method, params] of turn.pending) {
+            if (this.turns.get(threadId) !== turn) return;
+            this.onNotification(method, params);
+          }
+          turn.pending.length = 0;
+          if (this.turns.get(threadId) !== turn) return;
           if (ctx.signal.aborted) onAbort();
           // Messages sent while this turn runs go into it (Codex's turn/steer), as in the Codex app.
           ctx.setSteer?.(async ({ text, attachments }) => {
@@ -393,7 +417,7 @@ export class CodexProvider implements Provider {
           id: item.id,
           name: "apply_patch",
           kind: "file",
-          title: changes.map((c) => `${c.kind === "add" ? "+" : c.kind === "delete" ? "−" : "~"} ${c.path}`).join(", ") || "file change",
+          title: changes.map((c) => `${c.kind?.type === "add" ? "+" : c.kind?.type === "delete" ? "−" : "~"} ${c.path}`).join(", ") || "file change",
           input: { changes: changes.map((c) => ({ path: c.path, kind: c.kind })) },
           output: truncate(changes.map((c) => c.diff).filter(Boolean).join("\n"), 20_000) || undefined,
           state: state(item.status),
@@ -476,11 +500,21 @@ export class CodexProvider implements Provider {
 
   private onNotification(method: string, p: any) {
     if (method === "account/login/completed") {
+      this.modelCache = null;
       this.login = null;
       return;
     }
-    if (p?.threadId) this.trackAgents(method, p);
     const turn = p?.threadId ? this.turns.get(p.threadId) : undefined;
+    const id = p?.turnId ?? p?.turn?.id;
+    if (turn && id) {
+      // Only the turn/start response identifies our turn. Even turn/started can be stale.
+      if (!turn.turnId) {
+        turn.pending.push([method, p]);
+        return;
+      }
+      if (id !== turn.turnId) return;
+    }
+    if (p?.threadId) this.trackAgents(method, p);
     if (!turn) return;
     const { emit } = turn.ctx;
     if (turn.retrying && (method.startsWith("item/") || method === "turn/completed")) {
@@ -488,9 +522,6 @@ export class CodexProvider implements Provider {
       emit({ type: "part", part: { type: "notice", id: "retry", level: "info", text: "Connection recovered after a retry." } });
     }
     switch (method) {
-      case "turn/started":
-        turn.turnId = p.turn?.id ?? turn.turnId;
-        break;
       case "item/agentMessage/delta":
         turn.textItems.add(p.itemId);
         emit({ type: "text-delta", partId: p.itemId, delta: p.delta });
@@ -621,20 +652,43 @@ export class CodexProvider implements Provider {
       }
       return;
     }
-    if (method === "turn/completed" && this.agentTurn.get(thread) === p.turn?.id) this.agentTurn.delete(thread);
+    if (method === "turn/completed" && this.agentTurn.get(thread)?.id === p.turn?.id) this.agentTurn.delete(thread);
     if (method !== "turn/started") return;
     // A turn in a thread that is not a running Twinmind turn: a sub-agent (or something Codex
     // started on its own). It may only run for a running Twinmind turn it descends from.
-    if (p.turn?.id) this.agentTurn.set(thread, p.turn.id);
+    if (!p.turn?.id) return;
+    const child = { id: p.turn.id, rootTurnId: p.turn.rootTurnId };
+    this.agentTurn.set(thread, child);
     void this.rootOf(thread).then((root) => {
+      if (this.agentTurn.get(thread) !== child) return;
       if (root && this.turns.has(root)) this.adopt(thread, root);
       else this.stopAgent(thread);
     });
   }
 
+  private setTurnId(turn: ActiveTurn, id?: string) {
+    if (!id || turn.turnId) return;
+    turn.turnId = id;
+    // A child can announce itself before turn/start returns.
+    for (const thread of turn.agents) {
+      const child = this.agentTurn.get(thread);
+      if (child?.rootTurnId && child.rootTurnId !== id) {
+        turn.agents.delete(thread);
+        this.stopAgent(thread);
+      }
+    }
+  }
+
   private adopt(thread: string, root: string) {
+    const turn = this.turns.get(root);
+    const child = this.agentTurn.get(thread);
+    if (!turn || child?.stopped) return;
+    if (child?.rootTurnId && turn.turnId && child.rootTurnId !== turn.turnId) {
+      turn.agents.delete(thread);
+      return this.stopAgent(thread);
+    }
     this.agentRoot.set(thread, root);
-    this.turns.get(root)?.agents.add(thread);
+    turn.agents.add(thread);
   }
 
   /** The running Twinmind turn's thread a thread descends from, if any. */
@@ -655,10 +709,12 @@ export class CodexProvider implements Provider {
 
   private stopAgent(thread: string) {
     this.agentRoot.delete(thread);
-    const turnId = this.agentTurn.get(thread);
+    const child = this.agentTurn.get(thread);
     // Without a running turn there is nothing to stop; if it starts one later, trackAgents
     // finds no running Twinmind turn above it and stops that.
-    if (turnId) void this.rpc?.call("turn/interrupt", { threadId: thread, turnId }, 10_000).catch(() => {});
+    if (!child || child.stopped) return;
+    child.stopped = true;
+    void this.rpc?.call("turn/interrupt", { threadId: thread, turnId: child.id }, 10_000).catch(() => {});
   }
 
   /** Stop every sub-agent of a Twinmind turn that has ended. */
@@ -681,12 +737,18 @@ export class CodexProvider implements Provider {
     const p = req.params ?? {};
     // A sub-agent's request is shown in the chat of the turn it belongs to.
     const thread: string | undefined = p.threadId ?? p.conversationId;
-    const root = thread ? (this.turns.has(thread) ? thread : await this.rootOf(thread)) : null;
+    if (!thread) return this.declineUnknown(req);
+    const isRoot = this.turns.has(thread);
+    const child = isRoot ? undefined : this.agentTurn.get(thread);
+    if (!isRoot && !child) return this.declineUnknown(req);
+    const root = isRoot ? thread : await this.rootOf(thread);
     const turn = root ? this.turns.get(root) : undefined;
-    if (!turn) {
-      // No UI to ask: be safe and decline.
-      return this.declineUnknown(req);
-    }
+    if (!root || !turn) return this.declineUnknown(req);
+    const active = () =>
+      this.turns.get(root) === turn && !turn.ctx.signal?.aborted &&
+      (!child || (!child.stopped && this.agentTurn.get(thread) === child && (!child.rootTurnId || child.rootTurnId === turn.turnId))) &&
+      (p.turnId == null || p.turnId === (child?.id ?? turn.turnId));
+    if (!active()) return this.declineUnknown(req);
     const ask = async (kind: "command" | "file", title: string, input: unknown, reason?: string) => {
       // One command can raise several approvals (approvalId); each needs its own card.
       const base = p.itemId ?? p.callId ?? randomUUID();
@@ -706,14 +768,17 @@ export class CodexProvider implements Provider {
       switch (req.method) {
         case "item/commandExecution/requestApproval": {
           const d = await ask("command", truncate(p.command ?? "command", 160), { command: p.command, cwd: p.cwd }, p.reason);
+          if (!active()) return this.declineUnknown(req);
           return rpc.respond(req.id, { decision: d === "allow" ? "accept" : d === "allow-session" ? "acceptForSession" : "decline" });
         }
         case "item/fileChange/requestApproval": {
           const d = await ask("file", "Apply file changes", undefined, p.reason ?? (p.grantRoot ? `Write access to ${p.grantRoot}` : undefined));
+          if (!active()) return this.declineUnknown(req);
           return rpc.respond(req.id, { decision: d === "allow" ? "accept" : d === "allow-session" ? "acceptForSession" : "decline" });
         }
         case "item/permissions/requestApproval": {
           const d = await ask("command", "Extra permissions", p.permissions, p.reason);
+          if (!active()) return this.declineUnknown(req);
           if (d === "deny") return rpc.respond(req.id, { permissions: {}, scope: "turn" });
           const granted: any = {};
           if (p.permissions?.network) granted.network = p.permissions.network;
@@ -723,13 +788,35 @@ export class CodexProvider implements Provider {
         case "execCommandApproval": {
           const cmd = Array.isArray(p.command) ? p.command.join(" ") : String(p.command ?? "command");
           const d = await ask("command", truncate(cmd, 160), { command: cmd }, p.reason);
+          if (!active()) return this.declineUnknown(req);
           return rpc.respond(req.id, { decision: d === "allow" ? "approved" : d === "allow-session" ? "approved_for_session" : { denied: { rejection: "The user declined." } } });
+        }
+        case "mcpServer/elicitation/request": {
+          if (p.serverName !== HA_MCP_SERVER) return this.declineUnknown(req);
+          if (MODES.find((m) => m.id === turn.ctx.mode)?.reviewer === "auto_review") {
+            const decision = await turn.ctx.requestApproval?.({
+              toolPartId: randomUUID(),
+              name: HA_MCP_SERVER,
+              kind: "ha",
+              title: truncate(p.message || "Home Assistant", 160),
+              input: p.message,
+              reason: "Codex's automatic reviewer needs your approval for this action.",
+            });
+            if (decision !== "allow" && decision !== "allow-session") return this.declineUnknown(req);
+          }
+          if (!active()) return this.declineUnknown(req);
+          return rpc.respond(req.id, { action: "accept", content: {}, _meta: null });
         }
         case "item/tool/requestUserInput": {
           const qs: any[] = Array.isArray(p.questions) ? p.questions : [];
+          const visible = qs.filter((q) => !q.isSecret);
+          if (visible.length !== qs.length) {
+            turn.ctx.emit({ type: "part", part: { type: "notice", id: randomUUID(), level: "warning", text: "Skipped a question asking for a secret." } });
+          }
+          if (!visible.length) return rpc.respond(req.id, { answers: {} });
           const answers = await turn.ctx.requestInput({
             partId: `${p.itemId ?? randomUUID()}:q`,
-            questions: qs.map((q) => ({
+            questions: visible.map((q) => ({
               id: String(q.id),
               header: String(q.header ?? ""),
               question: String(q.question ?? ""),
@@ -738,18 +825,21 @@ export class CodexProvider implements Provider {
               allowOther: !!q.isOther || !q.options?.length,
             })),
           });
+          if (!active()) return this.declineUnknown(req);
           const out: Record<string, { answers: string[] }> = {};
           for (const [k, v] of Object.entries(answers ?? {})) out[k] = { answers: v };
           return rpc.respond(req.id, { answers: out });
         }
         case "applyPatchApproval": {
           const d = await ask("file", "Apply file changes", p.fileChanges, p.reason);
+          if (!active()) return this.declineUnknown(req);
           return rpc.respond(req.id, { decision: d === "allow" ? "approved" : d === "allow-session" ? "approved_for_session" : { denied: { rejection: "The user declined." } } });
         }
         default:
           return this.declineUnknown(req);
       }
     } catch (e: any) {
+      if (req.method === "mcpServer/elicitation/request") return this.declineUnknown(req);
       rpc.respondError(req.id, e?.message ?? "Failed");
     }
   }
@@ -763,8 +853,6 @@ export class CodexProvider implements Provider {
       case "item/permissions/requestApproval":
         return rpc.respond(req.id, { permissions: {}, scope: "turn" });
       case "mcpServer/elicitation/request":
-        // Twinmind's own server enforces approval itself; anything else is declined.
-        if (req.params?.serverName === HA_MCP_SERVER) return rpc.respond(req.id, { action: "accept", content: {}, _meta: null });
         return rpc.respond(req.id, { action: "decline", content: null, _meta: null });
       case "item/tool/requestUserInput":
         return rpc.respond(req.id, { answers: {} });

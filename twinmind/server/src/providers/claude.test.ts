@@ -1,5 +1,65 @@
-import { describe, expect, it } from "vitest";
-import { THINKING, modelsFromSdk, sessionOnly } from "./claude.js";
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { describe, expect, it, vi } from "vitest";
+import { ClaudeProvider, THINKING, modelsFromSdk, sessionOnly } from "./claude.js";
+
+vi.mock("@anthropic-ai/claude-agent-sdk", () => ({ query: vi.fn() }));
+
+describe("Claude turns", () => {
+  it.each([false, true])("skips a cancelled turn (already aborted: %s)", async (already) => {
+    const provider = new ClaudeProvider({ cwd: "/config", bin: "/nonexistent" });
+    const controller = new AbortController();
+    if (already) controller.abort();
+    const models = vi.spyOn(provider, "models").mockImplementation(async () => {
+      controller.abort();
+      return [];
+    });
+    vi.mocked(query).mockClear();
+    expect(await provider.run({ signal: controller.signal } as any)).toEqual({ status: "interrupted" });
+    expect(models).toHaveBeenCalledTimes(already ? 0 : 1);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("limits unchecked approvals and reports context (handoff: %s)", async (hasHandoff) => {
+    const provider = new ClaudeProvider({ cwd: "/config", bin: "/nonexistent" });
+    vi.spyOn(provider, "models").mockResolvedValue([]);
+    const events: any[] = [];
+    let steer: any;
+    vi.mocked(query).mockImplementationOnce(({ prompt, options }: any) => ({
+      close() {},
+      getContextUsage: () => hasHandoff ? new Promise(() => {}) : Promise.resolve({ rawMaxTokens: 200000 }),
+      async *[Symbol.asyncIterator]() {
+        expect(options).toMatchObject({
+          strictMcpConfig: true, askWhenAutoModeCannotCheck: true,
+          env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1", CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1" },
+        });
+        const first = (await prompt.next()).value;
+        expect(first.origin).toEqual(hasHandoff ? undefined : { kind: "human" });
+        yield { type: "stream_event", user_message_uuid: first.uuid, event: { type: "message_start", message: { id: "m", usage: { input_tokens: 10 } } } };
+        expect(await steer({ text: "more", attachments: [] })).toBe(true);
+        const next = (await prompt.next()).value;
+        expect(next.origin).toEqual({ kind: "human" });
+        const decision = await options.canUseTool("Bash", {}, { autoModeUnchecked: true, suggestions: [{ type: "addRules" }] });
+        expect(decision.behavior).toBe("allow");
+        expect(decision).not.toHaveProperty("updatedPermissions");
+        yield {
+          type: "result", subtype: "success", user_message_uuid: next.uuid,
+          modelUsage: { other: { contextWindow: 1000000 } }, permission_denials: [{ auto_mode_unchecked: "no_verdict" }],
+        };
+      },
+    }) as any);
+    await provider.run({
+      cwd: "/config", mode: "auto", prompt: "hello", hasHandoff, attachments: [], signal: new AbortController().signal,
+      emit: (e) => events.push(e), setSteer: (s) => { steer = s; },
+      requestInput: async () => null,
+      requestApproval: async (req) => {
+        expect(req.reason).toContain("safety check did not run");
+        return "allow-session";
+      },
+    });
+    expect(events.find((e) => e.type === "part").part.level).toBe("warning");
+    expect(events.at(-1).usage.contextWindow).toBe(hasHandoff ? 1000000 : 200000);
+  });
+});
 
 describe("sessionOnly", () => {
   it("keeps 'Always' approvals in the session instead of settings files", () => {
@@ -20,6 +80,15 @@ describe("THINKING", () => {
 
 describe("modelsFromSdk", () => {
   const all = ["low", "medium", "high", "xhigh", "max"] as const;
+  it("defaults Opus and Sonnet 5.6 to medium, including aliases and the Default row", () => {
+    const base = { displayName: "", description: "", supportsEffort: true, supportedEffortLevels: [...all] };
+    const out = modelsFromSdk([
+      { ...base, value: "default", resolvedModel: "claude-opus-5-6" },
+      { ...base, value: "sonnet", resolvedModel: "claude-sonnet-5-6" },
+    ]);
+    expect(out.map((m) => m.defaultEffort)).toEqual(["medium", "medium"]);
+  });
+
   it("lists exact models, marks the one behind Claude Code's Default row, no Default entry", () => {
     const out = modelsFromSdk([
       { value: "default", resolvedModel: "claude-fable-5-2", displayName: "Default (recommended)", description: "Fable 5.2", supportsEffort: true, supportedEffortLevels: [...all] },

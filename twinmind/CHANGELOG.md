@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0
+
+- **Queued messages keep their assistant and access mode.** Switching to Full access
+  leaves earlier Read only messages in Read only. Rapid follow-ups stay in order,
+  and late events from a stopped reply no longer end the next one.
+- **New Claude models.** Opus 5.6, Sonnet 5.6, Haiku 5.5 and Fable 5.2 are available
+  with the updated Claude Agent SDK. Opus and Sonnet 5.6 start at Medium effort.
+  The context meter now uses the window Claude reports for the session.
+- **Auto asks when it needs help.** If Claude cannot run its safety check, approval
+  applies to that action only. If Codex passes a Home Assistant change back to you
+  for review, you now get an approval card.
+- **Work stops with the reply.** Each reply gets its own Home Assistant tool link.
+  Claude background tasks are disabled and late Codex sub-agents are stopped.
+  Twinmind skips project notes and skills that link outside the working folder.
+- **Codex updated to 0.179.0.** The model picker shows all pages and refreshes
+  after sign-in. File changes show additions and deletions correctly. Questions
+  asking for secrets are skipped.
+
 ## 0.6.2
 
 - **Big dashboards can be edited.** A dashboard is saved as one whole configuration (often

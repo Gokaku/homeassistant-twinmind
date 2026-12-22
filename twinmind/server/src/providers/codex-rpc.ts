@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
@@ -55,7 +56,8 @@ export class CodexRpc extends EventEmitter {
   start(): Promise<void> {
     if (this.ready) return this.ready;
     this.ready = (async () => {
-      const proc = spawn(this.bin, ["app-server"], { env: this.env(), stdio: ["pipe", "pipe", "pipe"] });
+      const env = this.env();
+      const proc = spawn(this.bin, ["app-server"], { cwd: env.CODEX_HOME || os.homedir(), env, stdio: ["pipe", "pipe", "pipe"] });
       this.proc = proc;
       // Everything below only touches shared state if this is still the current process,
       // so an old process exiting late cannot break a newer one.
@@ -122,7 +124,7 @@ export class CodexRpc extends EventEmitter {
     this.proc.stdin.write(JSON.stringify(obj) + "\n");
   }
 
-  async call<T = any>(method: string, params: unknown = {}, timeoutMs = 60_000): Promise<T> {
+  async call<T = any>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
     await this.start();
     return this.request<T>(method, params, timeoutMs);
   }

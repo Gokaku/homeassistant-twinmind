@@ -42,6 +42,7 @@ interface Outgoing {
   text: string;
   attachments: StoredUpload[];
   userMsg: ChatMessage;
+  steering?: Promise<boolean>;
 }
 
 interface PendingApproval {
@@ -56,7 +57,7 @@ export class ChatService implements ToolGate {
   private approvals = new Map<string, PendingApproval>();
   /** Open questions, by question part id. */
   private inputs = new Map<string, { conversationId: string; resolve: (a: Record<string, string[]> | null) => void }>();
-  /** conversation id -> MCP token, and back. Tokens live as long as the process. */
+  /** conversation id -> MCP token, and back. Tokens expire with the turn. */
   private tokens = new Map<string, string>();
   private tokenOwners = new Map<string, string>();
   /** conversation id -> HA tools the user allowed for the rest of the session. */
@@ -151,11 +152,15 @@ export class ChatService implements ToolGate {
     return { ok: true };
   }
 
-  /** Drop per-conversation state when a conversation is deleted. */
-  forget(conversationId: string) {
+  private revokeToken(conversationId: string) {
     const t = this.tokens.get(conversationId);
     if (t) this.tokenOwners.delete(t);
     this.tokens.delete(conversationId);
+  }
+
+  /** Drop per-conversation state when a conversation is deleted. */
+  forget(conversationId: string) {
+    this.revokeToken(conversationId);
     this.sessionAllowed.delete(conversationId);
   }
 
@@ -232,36 +237,31 @@ export class ChatService implements ToolGate {
   private async followUp(conv: Conversation, running: RunningTurn, out: Outgoing, clientRequestId: string): Promise<void> {
     const queue = this.queues.get(conv.id) ?? [];
     // Steer only into a reply of the same assistant and mode, and never past queued messages.
-    const canSteer = !!running.steer && !queue.length && running.provider === out.provider.id && running.mode === out.mode;
+    const canSteer = !!running.steer && queue.every((q) => q.steering) && running.provider === out.provider.id && running.mode === out.mode;
+    // Reserve the send order before awaiting any steer, even if a later one finishes first.
+    queue.push(out);
+    this.queues.set(conv.id, queue);
     out.userMsg.queued = true;
     this.store.addMessage(conv, out.userMsg);
     this.broadcast({ type: "conversation", meta: this.metaWithStatus(conv), clientRequestId });
     this.broadcast({ type: "message", conversationId: conv.id, message: out.userMsg });
-    if (canSteer && (await running.steer!({ text: out.text || "(see attached files)", attachments: out.attachments }).catch(() => false))) {
-      // Accepted: the provider handles it within this reply.
-      delete out.userMsg.queued;
-      this.broadcast({ type: "message", conversationId: conv.id, message: out.userMsg });
-      if (this.running.get(conv.id) === running) {
+    if (canSteer) {
+      out.steering = running.steer!({ text: out.text || "(see attached files)", attachments: out.attachments }).catch(() => false);
+      const accepted = await out.steering;
+      delete out.steering;
+      if (this.running.get(conv.id) !== running) return; // stopped while steering
+      if (accepted) {
+        queue.splice(queue.indexOf(out), 1);
+        delete out.userMsg.queued;
+        this.broadcast({ type: "message", conversationId: conv.id, message: out.userMsg });
         // What the assistant says from here on answers this message: show it below it.
         const segment = this.newAssistant(out);
         this.store.addMessage(conv, segment);
         running.assistant = segment;
         running.segments.push(segment);
         this.broadcast({ type: "message", conversationId: conv.id, message: segment });
-      } else if (conv.native[running.provider] && !conv.messages.some((m) => m.queued)) {
-        // The reply ended while the message was being taken: it was part of that reply all the same.
-        conv.seen[running.provider] = conv.messages.length;
       }
-      await this.store.save(conv).catch(() => {});
-      return;
     }
-    if (!this.running.has(conv.id)) {
-      // The reply ended in the meantime and nothing picked this message up: send it now.
-      delete out.userMsg.queued;
-      return this.startTurn(conv, [out]);
-    }
-    queue.push(out);
-    this.queues.set(conv.id, queue);
     await this.store.save(conv).catch(() => {});
   }
 
@@ -269,7 +269,7 @@ export class ChatService implements ToolGate {
   unqueue(conversationId: string, messageId: string): boolean {
     const queue = this.queues.get(conversationId);
     const i = queue?.findIndex((q) => q.userMsg.id === messageId) ?? -1;
-    if (!queue || i < 0) return false;
+    if (!queue || i < 0 || queue[i].steering) return false;
     queue.splice(i, 1);
     this.removeMessage(conversationId, messageId);
     return true;
@@ -298,8 +298,8 @@ export class ChatService implements ToolGate {
   }
 
   /**
-   * Run one turn for `batch`: one message, or all messages queued during the previous reply
-   * (sent together, as Claude Code and Codex do; the last one's assistant, mode and model).
+   * Run one turn for `batch`: consecutive messages for the same assistant and mode,
+   * using the last one's model and effort.
    * The user messages are already in the conversation.
    */
   private async startTurn(conv: Conversation, batch: Outgoing[], clientRequestId?: string): Promise<void> {
@@ -308,7 +308,10 @@ export class ChatService implements ToolGate {
     const first = conv.messages.indexOf(batch[0].userMsg);
     const history = conv.messages.slice(0, first < 0 ? conv.messages.length : first);
     const assistant = this.newAssistant(last);
-    this.store.addMessage(conv, assistant);
+    // Keep later batches after this reply so a handoff includes it in the transcript.
+    const waiting = conv.messages.findIndex((m) => m.queued);
+    if (waiting < 0) this.store.addMessage(conv, assistant);
+    else conv.messages.splice(waiting, 0, assistant);
     conv.provider = provider.id;
 
     const controller = new AbortController();
@@ -322,13 +325,14 @@ export class ChatService implements ToolGate {
 
     const text = batch.map((o) => o.text || "(see attached files)").join("\n\n");
     const prompt = buildPrompt(conv, history, provider.id, text);
-    void this.runTurn(conv, provider, prompt, batch.flatMap((o) => o.attachments), mode, model, effort, controller);
+    void this.runTurn(conv, provider, prompt, prompt !== text, batch.flatMap((o) => o.attachments), mode, model, effort, controller);
   }
 
   private async runTurn(
     conv: Conversation,
     provider: Provider,
     prompt: string,
+    hasHandoff: boolean,
     attachments: StoredUpload[],
     mode: string,
     model: string | undefined,
@@ -466,6 +470,7 @@ export class ChatService implements ToolGate {
     try {
       const r = await provider.run({
         prompt,
+        hasHandoff,
         attachments,
         mode,
         model,
@@ -490,9 +495,16 @@ export class ChatService implements ToolGate {
         upsert({ type: "notice", id: randomUUID(), level: "error", text: error });
       }
     } finally {
+      this.revokeToken(cid);
       for (const [id, a] of this.approvals) if (a.conversationId === cid) a.resolve("deny"), this.approvals.delete(id);
       for (const q of [...this.inputs.values()]) if (q.conversationId === cid) q.resolve(null);
       turnState.steer = undefined;
+      // A steer can still be accepted as the reply ends. Never send it twice.
+      const queued = this.queues.get(cid) ?? [];
+      if (status !== "interrupted" && queued.some((q) => q.steering)) {
+        await Promise.all(queued.map((q) => q.steering));
+        if (controller.signal.aborted) status = "interrupted";
+      }
       for (const segment of turnState.segments) {
         // Any tool still marked running did not finish.
         for (const p of segment.parts) {
@@ -515,11 +527,16 @@ export class ChatService implements ToolGate {
       if (nativeIdSet || conv.native[pid]) conv.seen[pid] = firstQueued < 0 ? conv.messages.length : firstQueued;
       conv.updatedAt = Date.now();
       this.running.delete(cid);
-      const queued = this.queues.get(cid) ?? [];
       this.queues.delete(cid);
       const alive = this.store.get(cid) === conv;
       // Stopping a reply also drops what was queued behind it (the app puts it back in the composer).
-      const next = status === "interrupted" || !alive ? [] : queued;
+      let next: Outgoing[] = [];
+      if (status !== "interrupted" && alive && queued.length) {
+        const first = queued[0];
+        const split = queued.findIndex((q) => q.provider.id !== first.provider.id || q.mode !== first.mode);
+        next = queued.splice(0, split < 0 ? queued.length : split);
+        if (queued.length) this.queues.set(cid, queued);
+      }
       if (status === "interrupted") for (const q of queued) conv.messages = conv.messages.filter((m) => m !== q.userMsg);
       for (const q of next) delete q.userMsg.queued;
       for (const m of dropped) this.broadcast({ type: "message.removed", conversationId: cid, messageId: m.id });

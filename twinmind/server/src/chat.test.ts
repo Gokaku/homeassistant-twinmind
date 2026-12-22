@@ -11,7 +11,7 @@ import { UploadStore } from "./uploads.js";
 
 /** A provider whose turn runs whatever the test hands it. */
 class ScriptedProvider implements Provider {
-  readonly id = "mock" as const;
+  constructor(readonly id: "mock" | "codex" = "mock") {}
   readonly label = "Scripted";
   readonly defaultMode = "ask";
   readonly modes = [
@@ -38,6 +38,7 @@ let dir = "";
 let chat: ChatService;
 let store: ConversationStore;
 const provider = new ScriptedProvider();
+const other = new ScriptedProvider("codex");
 const events: ServerEvent[] = [];
 const ended = new Map<string, () => void>();
 
@@ -47,7 +48,7 @@ beforeAll(async () => {
   const uploads = new UploadStore(dir, 1024);
   await store.init();
   await uploads.init();
-  chat = new ChatService(store, uploads, new Map([["mock", provider]]), dir, (e) => {
+  chat = new ChatService(store, uploads, new Map([["mock", provider], ["codex", other]]), dir, (e) => {
     events.push(e);
     if (e.type === "turn.end") ended.get(e.conversationId)?.();
   });
@@ -146,8 +147,8 @@ describe("messages sent while a reply is running", () => {
     for (let i = 0; i < 400 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
     expect(cond()).toBe(true);
   };
-  const send = (text: string, conversationId?: string) =>
-    chat.send({ type: "send", clientRequestId: "r", provider: "mock", mode: "ask", text, conversationId });
+  const send = (text: string, conversationId?: string, mode = "ask") =>
+    chat.send({ type: "send", clientRequestId: "r", provider: "mock", mode, text, conversationId });
   /** Starts a turn that runs until release() is called; returns its conversation id. */
   async function startBlocked(onCtx: (ctx: TurnContext) => void = () => {}) {
     let release!: () => void;
@@ -167,6 +168,21 @@ describe("messages sent while a reply is running", () => {
   }
   const messages = (cid: string) => store.get(cid)!.messages;
   const textOf = (m: any) => m.parts.find((p: any) => p.type === "text")?.text;
+
+  it("revokes the previous MCP link before a queued reply starts", async () => {
+    const tokens: string[] = [];
+    let reused = false;
+    const { cid, release, prompts } = await startBlocked((ctx) => {
+      if (tokens.length) reused = !!chat.session(tokens[0]);
+      tokens.push(tokenOf(ctx));
+    });
+    await send("second", cid);
+    release();
+    await until(() => prompts.length === 2 && !chat.isRunning(cid));
+    expect(reused).toBe(false);
+    expect(tokens[0]).not.toBe(tokens[1]);
+    expect(chat.session(tokens[1])).toBeNull();
+  });
 
   it("queues a message and sends it when the reply ends", async () => {
     const { cid, release, prompts } = await startBlocked();
@@ -197,6 +213,66 @@ describe("messages sent while a reply is running", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(prompts).toEqual(["first", "second\n\nthird"]);
     expect(messages(cid).map((m) => m.role)).toEqual(["user", "assistant", "user", "user", "assistant"]);
+  });
+
+  it("batches only consecutive queued messages in the same mode", async () => {
+    const modes: string[] = [];
+    const { cid, release, prompts } = await startBlocked((ctx) => modes.push(ctx.mode));
+    await send("second", cid);
+    await send("third", cid);
+    await send("fourth", cid, "auto");
+    await send("fifth", cid);
+    release();
+    await until(() => !chat.isRunning(cid));
+    expect(prompts).toEqual(["first", "second\n\nthird", "fourth", "fifth"]);
+    expect(modes).toEqual(["ask", "ask", "auto", "ask"]);
+  });
+
+  it("hands the preceding reply to a different queued assistant in the same mode", async () => {
+    const { cid, release, prompts } = await startBlocked((ctx) => {
+      if (ctx.prompt === "second") ctx.emit({ type: "part", part: { type: "text", id: "t", text: "second reply" } });
+    });
+    let handoff = "";
+    other.script = async (ctx) => { handoff = ctx.prompt; };
+    await send("second", cid);
+    await chat.send({ type: "send", clientRequestId: "r", provider: "codex", mode: "ask", text: "third", conversationId: cid });
+    release();
+    await until(() => !chat.isRunning(cid));
+    expect(prompts).toEqual(["first", "second"]);
+    expect(handoff).toContain("second reply");
+    expect(handoff.endsWith("third")).toBe(true);
+  });
+
+  it("drops pending steers and later batches on Stop", async () => {
+    let fail!: (ok: boolean) => void;
+    const { cid, release, prompts } = await startBlocked((ctx) => {
+      ctx.setSteer?.(() => new Promise((resolve) => (fail = resolve)));
+    });
+    const sending = send("second", cid);
+    await send("third", cid, "auto");
+    chat.interrupt(cid);
+    release();
+    await until(() => !chat.isRunning(cid));
+    fail(false);
+    await sending;
+    expect(prompts).toEqual(["first"]);
+    expect(messages(cid).map((m) => m.role)).toEqual(["user", "assistant"]);
+  });
+
+  it("keeps both follow-ups in send order when steering fails in reverse order", async () => {
+    const fail: (() => void)[] = [];
+    const { cid, release, prompts } = await startBlocked((ctx) => {
+      ctx.setSteer?.(() => new Promise((resolve) => fail.push(() => resolve(false))));
+    });
+    const second = send("second", cid);
+    const third = send("third", cid);
+    fail[1]();
+    await third;
+    fail[0]();
+    await second;
+    release();
+    await until(() => !chat.isRunning(cid));
+    expect(prompts).toEqual(["first", "second\n\nthird"]);
   });
 
   it("steers a message into the running reply; later output goes below it", async () => {

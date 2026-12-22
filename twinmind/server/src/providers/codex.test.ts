@@ -6,6 +6,15 @@ import { CodexProvider, findProjectCodexConfig, modelsFromList, sandboxPolicyFor
 import { pickModel } from "./models.js";
 
 describe("findProjectCodexConfig", () => {
+  it("refuses project hooks", () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "tm-hooks-"));
+    const hooks = path.join(cwd, ".codex", "hooks.json");
+    fs.mkdirSync(path.dirname(hooks));
+    fs.writeFileSync(hooks, "{}");
+    expect(findProjectCodexConfig(cwd)).toBe(hooks);
+    fs.rmSync(cwd, { recursive: true });
+  });
+
   it("finds a project config in the working directory or a parent", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "tm-codex-"));
     const cwd = path.join(root, "config");
@@ -56,14 +65,14 @@ describe("threadConfig", () => {
   it("turns off everything that keeps working after the turn ended", () => {
     // Verified with codex 0.166: sub-agents and goals both ran on unattended, with the
     // sandbox of an earlier Full access turn.
-    expect(threadConfig(undefined)).toMatchObject({ features: { multi_agent: false, multi_agent_v2: false, goals: false } });
+    expect(threadConfig(undefined)).toMatchObject({ features: { multi_agent: false, multi_agent_v2: false, goals: false, hooks: false, in_app_local_automation: false, mcp_connection_sharing: false } });
   });
 });
 
 describe("models and thinking levels", () => {
   const list = modelsFromList({
     data: [
-      { id: "a", model: "gpt-a", displayName: "GPT A", hidden: false, isDefault: false, defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low", description: "Fast" }, { reasoningEffort: "medium" }, { reasoningEffort: "xhigh" }] },
+      { id: "a", model: "gpt-a", displayName: "GPT A", hidden: false, isDefault: false, defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low", description: "Fast" }, { reasoningEffort: "medium" }, { reasoningEffort: "xhigh" }, { reasoningEffort: "persistent" }] },
       { id: "b", model: "gpt-b", displayName: "GPT B", hidden: false, isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
       { id: "c", model: "gpt-c", displayName: "Hidden", hidden: true, isDefault: false, supportedReasoningEfforts: [] },
     ],
@@ -117,6 +126,159 @@ describe("sub-agents", () => {
     return { p, calls, turnFor, tick };
   }
   const started = (thread: string, turn: string) => ["turn/started", { threadId: thread, turn: { id: turn } }] as const;
+
+  it("stops a stale child even when the root turn id arrives later", async () => {
+    const { p, calls, turnFor, tick } = setup({ old: "main", current: "main" });
+    const turn = turnFor("main");
+    for (const id of ["old", "current"]) {
+      p.onNotification("turn/started", { threadId: id, turn: { id: "child", rootTurnId: id } });
+    }
+    await tick();
+    expect(calls).toEqual([]);
+    p.setTurnId(turn, "current");
+    expect([...turn.agents]).toEqual(["current"]);
+    expect(calls).toEqual([["turn/interrupt", { threadId: "old", turnId: "child" }]]);
+  });
+
+  it("asks on Auto review fallback and never accepts without a running turn", async () => {
+    const { p, turnFor, tick } = setup({ child: "main" });
+    const actions: string[] = [];
+    p.rpc.respond = (_: number, r: any) => actions.push(r.action);
+    const ask = (threadId: string) => p.onRequest({
+      method: "mcpServer/elicitation/request", id: 1, params: { threadId, serverName: "homeassistant", message: "Restart?" },
+    });
+    await ask("main");
+    await ask("child");
+    const turn = turnFor("main");
+    turn.ctx.mode = "auto";
+    await ask("main");
+    const cards: any[] = [];
+    turn.ctx.requestApproval = async (card: any) => cards.push(card) === 1 ? "deny" : "allow";
+    await ask("main");
+    p.onNotification(...started("child", "c"));
+    await tick();
+    await ask("child");
+    turn.ctx.mode = "untrusted";
+    await ask("main");
+    expect(cards.map((c) => c.input)).toEqual(["Restart?", "Restart?"]);
+    expect(actions).toEqual(["decline", "decline", "decline", "decline", "accept", "accept"]);
+  });
+
+  it("declines a late approval after the child turn has ended", async () => {
+    const { p, turnFor, tick } = setup({ child: "main" });
+    const turn = turnFor("main");
+    turn.ctx.mode = "auto";
+    p.onNotification(...started("child", "c"));
+    await tick();
+    turn.ctx.requestApproval = async () => {
+      p.onNotification("turn/completed", { threadId: "child", turn: { id: "c" } });
+      return "allow";
+    };
+    p.rpc.respond = (_: number, r: any) => r.action;
+    expect(await p.onRequest({
+      method: "mcpServer/elicitation/request", params: { threadId: "child", serverName: "homeassistant", message: "Restart?" },
+    })).toBe("decline");
+  });
+
+  it("ignores stale notifications on either side of turn/start and keeps early output", async () => {
+    const { p, tick, turnFor } = setup({});
+    const events: any[] = [];
+    const delta = (turnId: string) => p.onNotification("item/agentMessage/delta", { threadId: "main", turnId, itemId: "i", delta: turnId });
+    const complete = (id: string) => p.onNotification("turn/completed", { threadId: "main", turn: { id, status: "completed" } });
+    let unloads = 0;
+    p.models = async () => [];
+    p.rpc.call = async (method: string) => {
+      if (method === "thread/start") return { thread: { id: "main" } };
+      if (method === "thread/unsubscribe") unloads++;
+      if (method === "turn/start") {
+        p.onNotification(...started("main", "old"));
+        complete("old");
+        delta("new");
+        return { turn: { id: "new" } };
+      }
+    };
+    const result = p.run({
+      cwd: "/config", prompt: "hello", attachments: [], signal: new AbortController().signal,
+      emit: (e: any) => events.push(e),
+    });
+    await tick();
+    const turn = p.turns.get("main");
+    delta("old");
+    complete("old");
+    expect(p.turns.get("main")?.turnId).toBe("new");
+    expect(events.filter((e) => e.type === "text-delta").map((e) => e.delta)).toEqual(["new"]);
+    complete("new");
+    expect(await result).toEqual({ status: "completed" });
+    const next = turnFor("main");
+    turn.resolve("interrupted");
+    expect(p.turns.get("main")).toBe(next);
+    expect(unloads).toBe(1);
+  });
+
+  it("declines stale root and child requests and rechecks after approval", async () => {
+    const { p, turnFor, tick } = setup({ child: "main" });
+    const turn = turnFor("main");
+    turn.turnId = "current";
+    p.rpc.respond = (_: number, r: any) => r.decision;
+    const ask = (threadId: string, turnId?: string) => p.onRequest({
+      method: "item/commandExecution/requestApproval", params: { threadId, turnId, command: "pwd" },
+    });
+    let asked = 0;
+    turn.ctx.requestApproval = async () => {
+      asked++;
+      p.onNotification("turn/completed", { threadId: "child", turn: { id: "c" } });
+      return "allow";
+    };
+    p.onNotification(...started("child", "c"));
+    await tick();
+    expect(await ask("main", "old")).toBe("decline");
+    expect(await ask("child", "old")).toBe("decline");
+    expect(await ask("child", "c")).toBe("decline");
+    expect(await ask("child")).toBe("decline");
+    expect(asked).toBe(1);
+  });
+
+  it("does not start an already cancelled turn", async () => {
+    const { p, calls } = setup({});
+    expect(await p.run({ signal: AbortSignal.abort() })).toEqual({ status: "interrupted" });
+    expect(calls).toEqual([]);
+  });
+
+  it("labels additions and deletions from tagged patch kinds", () => {
+    const { p } = setup({});
+    const changes = [{ path: "a", kind: { type: "add" } }, { path: "b", kind: { type: "delete" } }];
+    expect(p.toolFromItem({ type: "fileChange", changes }).title).toBe("+ a, \u2212 b");
+  });
+
+  it("skips secret questions without putting them in the chat", async () => {
+    const { p, turnFor } = setup({});
+    const turn = turnFor("main");
+    const events: any[] = [];
+    turn.ctx.emit = (e: any) => events.push(e);
+    p.rpc.respond = (_: number, r: any) => events.push(r);
+    await p.onRequest({ method: "item/tool/requestUserInput", params: { threadId: "main", questions: [{ id: "key", isSecret: true, question: "Password?" }] } });
+    expect(events).toEqual([expect.objectContaining({ type: "part" }), { answers: {} }]);
+    expect(JSON.stringify(events)).not.toContain("Password");
+  });
+
+  it("reads all model pages and invalidates the cache on account changes", async () => {
+    const { p } = setup({});
+    const calls: any[] = [];
+    p.rpc.call = async (method: string, params: any) => {
+      calls.push([method, params]);
+      if (method === "model/list") return params.cursor ? { data: [{ id: "b", isDefault: true }] } : { data: [{ id: "a" }], nextCursor: "more" };
+    };
+    expect((await p.models()).map((m: any) => m.id)).toEqual(["a", "b"]);
+    await p.models();
+    expect(calls).toHaveLength(2);
+    p.onNotification("account/login/completed", {});
+    await p.models();
+    expect(calls).toHaveLength(4);
+    await p.logout();
+    expect(calls[4]).toEqual(["account/logout", undefined]);
+    await p.models();
+    expect(calls).toHaveLength(7);
+  });
 
   it("lets a turn's sub-agents work, also nested ones, and stops them all when the turn ends", async () => {
     const { p, calls, turnFor, tick } = setup({ a: "main", b: "a" });
